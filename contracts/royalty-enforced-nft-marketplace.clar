@@ -10,6 +10,13 @@
 (define-constant err-token-not-found (err u106))
 (define-constant err-same-seller-buyer (err u107))
 (define-constant err-invalid-price (err u108))
+(define-constant err-auction-exists (err u109))
+(define-constant err-auction-not-found (err u110))
+(define-constant err-auction-ended (err u111))
+(define-constant err-auction-not-ended (err u112))
+(define-constant err-bid-too-low (err u113))
+(define-constant err-auction-owner-bid (err u114))
+(define-constant err-invalid-duration (err u115))
 
 (define-data-var next-token-id uint u1)
 (define-data-var marketplace-fee-percent uint u250)
@@ -18,6 +25,8 @@
 (define-map token-royalty uint {creator: principal, royalty-percent: uint})
 (define-map token-listings uint {seller: principal, price: uint, active: bool})
 (define-map user-balances principal uint)
+(define-map token-auctions uint {seller: principal, min-bid: uint, current-bid: uint, highest-bidder: (optional principal), end-block: uint, active: bool})
+(define-map auction-bids {token-id: uint, bidder: principal} uint)
 
 (define-read-only (get-last-token-id)
   (- (var-get next-token-id) u1)
@@ -37,6 +46,10 @@
 
 (define-read-only (get-listing (token-id uint))
   (ok (map-get? token-listings token-id))
+)
+
+(define-read-only (get-auction (token-id uint))
+  (ok (map-get? token-auctions token-id))
 )
 
 (define-read-only (get-marketplace-fee)
@@ -68,11 +81,128 @@
   )
 )
 
+(define-public (start-auction (token-id uint) (min-bid uint) (duration-blocks uint))
+  (let ((owner (unwrap! (nft-get-owner? marketplace-nft token-id) err-token-not-found)))
+    (asserts! (is-eq tx-sender owner) err-not-token-owner)
+    (asserts! (> min-bid u0) err-invalid-price)
+    (asserts! (and (>= duration-blocks u144) (<= duration-blocks u4320)) err-invalid-duration)
+    (asserts! (is-none (map-get? token-auctions token-id)) err-auction-exists)
+    (asserts! (is-none (map-get? token-listings token-id)) err-listing-exists)
+    (map-set token-auctions token-id {
+      seller: tx-sender,
+      min-bid: min-bid,
+      current-bid: u0,
+      highest-bidder: none,
+      end-block: (+ stacks-block-height duration-blocks),
+      active: true
+    })
+    (ok true)
+  )
+)
+
+(define-public (place-bid (token-id uint) (bid-amount uint))
+  (let (
+    (auction (unwrap! (map-get? token-auctions token-id) err-auction-not-found))
+    (seller (get seller auction))
+    (current-bid (get current-bid auction))
+    (min-bid (get min-bid auction))
+    (end-block (get end-block auction))
+    (highest-bidder (get highest-bidder auction))
+    (user-balance (get-user-balance tx-sender))
+    (required-bid (if (> current-bid u0) (+ current-bid u1) min-bid))
+  )
+    (asserts! (get active auction) err-auction-not-found)
+    (asserts! (<= stacks-block-height end-block) err-auction-ended)
+    (asserts! (not (is-eq tx-sender seller)) err-auction-owner-bid)
+    (asserts! (>= bid-amount required-bid) err-bid-too-low)
+    (asserts! (>= user-balance bid-amount) err-insufficient-funds)
+    
+    (match highest-bidder
+      prev-bidder (map-set user-balances prev-bidder 
+                    (+ (get-user-balance prev-bidder) current-bid))
+      true
+    )
+    
+    (map-set user-balances tx-sender (- user-balance bid-amount))
+    (map-set auction-bids {token-id: token-id, bidder: tx-sender} bid-amount)
+    (map-set token-auctions token-id (merge auction {
+      current-bid: bid-amount,
+      highest-bidder: (some tx-sender)
+    }))
+    (ok true)
+  )
+)
+
+(define-public (finalize-auction (token-id uint))
+  (let (
+    (auction (unwrap! (map-get? token-auctions token-id) err-auction-not-found))
+    (seller (get seller auction))
+    (current-bid (get current-bid auction))
+    (highest-bidder (get highest-bidder auction))
+    (end-block (get end-block auction))
+    (royalty-info (unwrap! (map-get? token-royalty token-id) err-token-not-found))
+    (creator (get creator royalty-info))
+    (royalty-percent (get royalty-percent royalty-info))
+    (marketplace-fee (var-get marketplace-fee-percent))
+  )
+    (asserts! (get active auction) err-auction-not-found)
+    (asserts! (> stacks-block-height end-block) err-auction-not-ended)
+    
+    (if (> current-bid u0)
+      (match highest-bidder
+        winner (begin
+          (let (
+            (royalty-amount (/ (* current-bid royalty-percent) u10000))
+            (marketplace-fee-amount (/ (* current-bid marketplace-fee) u10000))
+            (seller-amount (- current-bid (+ royalty-amount marketplace-fee-amount)))
+          )
+            (map-set user-balances seller 
+              (+ (get-user-balance seller) seller-amount))
+            (if (> royalty-amount u0)
+              (map-set user-balances creator 
+                (+ (get-user-balance creator) royalty-amount))
+              true
+            )
+            (if (> marketplace-fee-amount u0)
+              (map-set user-balances contract-owner 
+                (+ (get-user-balance contract-owner) marketplace-fee-amount))
+              true
+            )
+            (try! (nft-transfer? marketplace-nft token-id seller winner))
+          )
+        )
+        true
+      )
+      true
+    )
+    
+    (map-delete token-auctions token-id)
+    (ok true)
+  )
+)
+
+(define-public (cancel-auction (token-id uint))
+  (let (
+    (auction (unwrap! (map-get? token-auctions token-id) err-auction-not-found))
+    (seller (get seller auction))
+    (current-bid (get current-bid auction))
+    (highest-bidder (get highest-bidder auction))
+  )
+    (asserts! (is-eq tx-sender seller) err-not-token-owner)
+    (asserts! (get active auction) err-auction-not-found)
+    (asserts! (is-eq current-bid u0) err-bid-too-low)
+    
+    (map-delete token-auctions token-id)
+    (ok true)
+  )
+)
+
 (define-public (list-nft (token-id uint) (price uint))
   (let ((owner (unwrap! (nft-get-owner? marketplace-nft token-id) err-token-not-found)))
     (asserts! (is-eq tx-sender owner) err-not-token-owner)
     (asserts! (> price u0) err-invalid-price)
     (asserts! (is-none (map-get? token-listings token-id)) err-listing-exists)
+    (asserts! (is-none (map-get? token-auctions token-id)) err-auction-exists)
     (map-set token-listings token-id {seller: tx-sender, price: price, active: true})
     (ok true)
   )
@@ -228,7 +358,8 @@
     uri: (map-get? token-uri token-id),
     owner: (nft-get-owner? marketplace-nft token-id),
     royalty: (map-get? token-royalty token-id),
-    listing: (map-get? token-listings token-id)
+    listing: (map-get? token-listings token-id),
+    auction: (map-get? token-auctions token-id)
   })
 )
 
@@ -306,6 +437,7 @@
   (let ((token-owner (unwrap! (nft-get-owner? marketplace-nft token-id) err-token-not-found)))
     (asserts! (is-eq tx-sender token-owner) err-not-token-owner)
     (map-delete token-listings token-id)
+    (map-delete token-auctions token-id)
     (try! (nft-transfer? marketplace-nft token-id tx-sender recipient))
     (ok true)
   )
@@ -326,6 +458,7 @@
   (let ((token-owner (unwrap! (nft-get-owner? marketplace-nft token-id) err-token-not-found)))
     (asserts! (is-eq tx-sender token-owner) err-not-token-owner)
     (map-delete token-listings token-id)
+    (map-delete token-auctions token-id)
     (map-delete token-uri token-id)
     (map-delete token-royalty token-id)
     (try! (nft-burn? marketplace-nft token-id tx-sender))
