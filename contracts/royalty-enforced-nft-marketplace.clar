@@ -17,6 +17,8 @@
 (define-constant err-bid-too-low (err u113))
 (define-constant err-auction-owner-bid (err u114))
 (define-constant err-invalid-duration (err u115))
+(define-constant err-not-whitelisted (err u116))
+(define-constant err-whitelist-not-found (err u117))
 
 (define-data-var next-token-id uint u1)
 (define-data-var marketplace-fee-percent uint u250)
@@ -27,6 +29,8 @@
 (define-map user-balances principal uint)
 (define-map token-auctions uint {seller: principal, min-bid: uint, current-bid: uint, highest-bidder: (optional principal), end-block: uint, active: bool})
 (define-map auction-bids {token-id: uint, bidder: principal} uint)
+(define-map collection-whitelists principal (list 100 principal))
+(define-map whitelist-enabled principal bool)
 
 (define-read-only (get-last-token-id)
   (- (var-get next-token-id) u1)
@@ -473,4 +477,86 @@
     total-volume: u0,
     active-listings: (len (filter is-listing-active (list u1 u2 u3 u4 u5 u6 u7 u8 u9 u10 u11 u12 u13 u14 u15 u16 u17 u18 u19 u20)))
   })
+)
+
+(define-public (enable-whitelist (creator principal))
+  (begin
+    (asserts! (is-eq tx-sender creator) err-not-token-owner)
+    (map-set whitelist-enabled creator true)
+    (ok true)
+  )
+)
+
+(define-public (disable-whitelist (creator principal))
+  (begin
+    (asserts! (is-eq tx-sender creator) err-not-token-owner)
+    (map-set whitelist-enabled creator false)
+    (ok true)
+  )
+)
+
+(define-public (add-to-whitelist (creator principal) (addresses (list 100 principal)))
+  (let ((current-whitelist (default-to (list) (map-get? collection-whitelists creator))))
+    (asserts! (is-eq tx-sender creator) err-not-token-owner)
+    (map-set collection-whitelists creator addresses)
+    (ok true)
+  )
+)
+
+(define-public (remove-from-whitelist (creator principal) (new-whitelist (list 100 principal)))
+  (begin
+    (asserts! (is-eq tx-sender creator) err-not-token-owner)
+    (map-set collection-whitelists creator new-whitelist)
+    (ok true)
+  )
+)
+
+(define-read-only (is-whitelisted (creator principal) (address principal))
+  (let ((whitelist (default-to (list) (map-get? collection-whitelists creator)))
+        (enabled (default-to false (map-get? whitelist-enabled creator))))
+    (ok {
+      enabled: enabled,
+      whitelisted: (if enabled (is-some (index-of? whitelist address)) true)
+    })
+  )
+)
+
+(define-read-only (get-whitelist (creator principal))
+  (ok (map-get? collection-whitelists creator))
+)
+
+(define-public (buy-nft-whitelisted (token-id uint))
+  (let (
+    (listing (unwrap! (map-get? token-listings token-id) err-listing-not-found))
+    (price (get price listing))
+    (seller (get seller listing))
+    (royalty-info (unwrap! (map-get? token-royalty token-id) err-token-not-found))
+    (creator (get creator royalty-info))
+    (royalty-percent (get royalty-percent royalty-info))
+    (marketplace-fee (var-get marketplace-fee-percent))
+    (royalty-amount (/ (* price royalty-percent) u10000))
+    (marketplace-fee-amount (/ (* price marketplace-fee) u10000))
+    (seller-amount (- price (+ royalty-amount marketplace-fee-amount)))
+    (whitelist (default-to (list) (map-get? collection-whitelists creator)))
+    (enabled (default-to false (map-get? whitelist-enabled creator)))
+  )
+    (asserts! (not (is-eq tx-sender seller)) err-same-seller-buyer)
+    (asserts! (get active listing) err-listing-not-found)
+    (asserts! (>= (stx-get-balance tx-sender) price) err-insufficient-funds)
+    (asserts! (or (not enabled) (is-some (index-of? whitelist tx-sender))) err-not-whitelisted)
+
+    (try! (stx-transfer? seller-amount tx-sender seller))
+    (if (> royalty-amount u0)
+      (try! (stx-transfer? royalty-amount tx-sender creator))
+      true
+    )
+    (if (> marketplace-fee-amount u0)
+      (try! (stx-transfer? marketplace-fee-amount tx-sender contract-owner))
+      true
+    )
+
+    (try! (nft-transfer? marketplace-nft token-id seller tx-sender))
+    (map-delete token-listings token-id)
+    (ok true)
+  )
 )
