@@ -470,6 +470,14 @@
   )
 )
 
+(define-public (update-token-uri (token-id uint) (new-uri (string-ascii 256)))
+  (let ((token-owner (unwrap! (nft-get-owner? marketplace-nft token-id) err-token-not-found)))
+    (asserts! (is-eq tx-sender token-owner) err-not-token-owner)
+    (map-set token-uri token-id new-uri)
+    (ok true)
+  )
+)
+
 (define-read-only (get-collection-stats)
   (ok {
     total-supply: (- (var-get next-token-id) u1),
