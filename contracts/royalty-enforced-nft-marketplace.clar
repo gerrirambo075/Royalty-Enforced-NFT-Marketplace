@@ -19,6 +19,8 @@
 (define-constant err-invalid-duration (err u115))
 (define-constant err-not-whitelisted (err u116))
 (define-constant err-whitelist-not-found (err u117))
+(define-constant err-offer-not-found (err u118))
+(define-constant err-rental-not-found (err u119))
 
 (define-data-var next-token-id uint u1)
 (define-data-var marketplace-fee-percent uint u250)
@@ -29,6 +31,8 @@
 (define-map user-balances principal uint)
 (define-map token-auctions uint {seller: principal, min-bid: uint, current-bid: uint, highest-bidder: (optional principal), end-block: uint, active: bool})
 (define-map auction-bids {token-id: uint, bidder: principal} uint)
+(define-map token-offers {token-id: uint, offerer: principal} uint)
+(define-map token-rentals uint {tenant: principal, expires-at: uint})
 (define-map collection-whitelists principal (list 100 principal))
 (define-map whitelist-enabled principal bool)
 
@@ -217,6 +221,35 @@
     (asserts! (is-eq tx-sender (get seller listing)) err-not-token-owner)
     (map-delete token-listings token-id)
     (ok true)
+  )
+)
+
+(define-public (rent-nft (token-id uint) (tenant principal) (duration-blocks uint))
+  (let ((token-owner (unwrap! (nft-get-owner? marketplace-nft token-id) err-token-not-found)))
+    (asserts! (is-eq tx-sender token-owner) err-not-token-owner)
+    (asserts! (> duration-blocks u0) err-invalid-duration)
+    (map-set token-rentals token-id {tenant: tenant, expires-at: (+ stacks-block-height duration-blocks)})
+    (ok true)
+  )
+)
+
+(define-public (revoke-rental (token-id uint))
+  (let ((token-owner (unwrap! (nft-get-owner? marketplace-nft token-id) err-token-not-found)))
+    (asserts! (is-eq tx-sender token-owner) err-not-token-owner)
+    (asserts! (is-some (map-get? token-rentals token-id)) err-rental-not-found)
+    (map-delete token-rentals token-id)
+    (ok true)
+  )
+)
+
+(define-read-only (get-rental-info (token-id uint))
+  (ok (map-get? token-rentals token-id))
+)
+
+(define-read-only (is-rented (token-id uint))
+  (match (map-get? token-rentals token-id)
+    rental (> (get expires-at rental) stacks-block-height)
+    false
   )
 )
 
@@ -421,6 +454,68 @@
   )
 )
 
+(define-read-only (get-offer (token-id uint) (offerer principal))
+  (ok (map-get? token-offers {token-id: token-id, offerer: offerer}))
+)
+
+(define-public (make-offer-escrow (token-id uint) (offer-amount uint))
+  (let (
+    (token-owner (unwrap! (nft-get-owner? marketplace-nft token-id) err-token-not-found))
+    (balance (get-user-balance tx-sender))
+    (existing-offer (map-get? token-offers {token-id: token-id, offerer: tx-sender}))
+  )
+    (asserts! (not (is-eq tx-sender token-owner)) err-same-seller-buyer)
+    (asserts! (> offer-amount u0) err-invalid-price)
+    (asserts! (>= balance offer-amount) err-insufficient-funds)
+    (match existing-offer
+      prev (map-set user-balances tx-sender (+ balance prev))
+      true
+    )
+    (map-set user-balances tx-sender (- (get-user-balance tx-sender) offer-amount))
+    (map-set token-offers {token-id: token-id, offerer: tx-sender} offer-amount)
+    (ok true)
+  )
+)
+
+(define-public (cancel-offer-escrow (token-id uint))
+  (let (
+    (offer-amount (unwrap! (map-get? token-offers {token-id: token-id, offerer: tx-sender}) err-offer-not-found))
+    (balance (get-user-balance tx-sender))
+  )
+    (map-set user-balances tx-sender (+ balance offer-amount))
+    (map-delete token-offers {token-id: token-id, offerer: tx-sender})
+    (ok true)
+  )
+)
+
+(define-public (accept-offer-escrow (token-id uint) (offerer principal))
+  (let (
+    (token-owner (unwrap! (nft-get-owner? marketplace-nft token-id) err-token-not-found))
+    (offer-amount (unwrap! (map-get? token-offers {token-id: token-id, offerer: offerer}) err-offer-not-found))
+    (royalty-info (unwrap! (map-get? token-royalty token-id) err-token-not-found))
+    (creator (get creator royalty-info))
+    (royalty-percent (get royalty-percent royalty-info))
+    (marketplace-fee (var-get marketplace-fee-percent))
+    (royalty-amount (/ (* offer-amount royalty-percent) u10000))
+    (marketplace-fee-amount (/ (* offer-amount marketplace-fee) u10000))
+    (seller-amount (- offer-amount (+ royalty-amount marketplace-fee-amount)))
+  )
+    (asserts! (is-eq tx-sender token-owner) err-not-token-owner)
+    (map-set user-balances tx-sender (+ (get-user-balance tx-sender) seller-amount))
+    (if (> royalty-amount u0)
+      (map-set user-balances creator (+ (get-user-balance creator) royalty-amount))
+      true
+    )
+    (if (> marketplace-fee-amount u0)
+      (map-set user-balances contract-owner (+ (get-user-balance contract-owner) marketplace-fee-amount))
+      true
+    )
+    (try! (nft-transfer? marketplace-nft token-id token-owner offerer))
+    (map-delete token-listings token-id)
+    (map-delete token-offers {token-id: token-id, offerer: offerer})
+    (ok true)
+  )
+)
 (define-read-only (calculate-fees (price uint) (royalty-percent uint))
   (let (
     (marketplace-fee (var-get marketplace-fee-percent))
